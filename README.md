@@ -3,6 +3,10 @@
 
 
 
+1.
+<token>
+
+2.
 <token>
 
 
@@ -101,8 +105,18 @@ c access token ---> Показывает мой профиль
 
 http://localhost:8080/users/me PUT: 
 
+1. 
+{
+    "name":"Suhrob",
+    "email":"user@example.com",
+    "password":"********",
+    "phone":"+992000000000"
+}  
+c токеном --> {
+    "message": "profile updated successfully"
+}  200 , OK
 
+ без access token ---> invalid authorization header format , 401 unauth
+ c неправильным токен ---> invalid or expired token, 401 unauth
 
-
- без access token ---> 
 
