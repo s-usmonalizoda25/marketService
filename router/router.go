@@ -14,6 +14,7 @@ func NewRouter(jwtManager *security.JWTManager, userHandler *handlers.UserHandle
 	mux.HandleFunc("POST /auth/verify", userHandler.Verify)
 	mux.HandleFunc("POST /auth/login", userHandler.Login)
 	mux.HandleFunc("POST /auth/refresh", userHandler.Refresh)
+	mux.HandleFunc("POST /auth/logout", handlers.AuthMiddleware(jwtManager, userHandler.Logout))
 
 	//профиль юзера
 	mux.HandleFunc("GET /users/me", handlers.AuthMiddleware(jwtManager, userHandler.GetProfile))
