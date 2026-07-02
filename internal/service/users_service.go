@@ -53,6 +53,10 @@ func NewMyUserService(repo repository.UserRepo, hasher *security.BcryptHasher, j
 }
 
 func (s *MyUserService) RegisterRequest(req models.RegisterReq) error {
+	_, found := s.cache.Get("linit:" + req.Email)
+	if found {
+		return errs.ErrTooManyRequests
+	}
 	otp, err := security.GenerateOTP()
 	if err != nil {
 		return err
@@ -63,18 +67,15 @@ func (s *MyUserService) RegisterRequest(req models.RegisterReq) error {
 		return err
 	}
 
-	hashedPassword, err := s.hasher.Hash(req.Password)
-	if err != nil {
-		return err
-	}
+	s.cache.Set("limit:"+req.Email, true, 2*time.Minute)
 
 	waitingUser := models.WaitingUser{
 		User: models.User{
-			Name:        req.Name,
-			Email:       req.Email,
-			Phone:       req.Phone,
-			PassworHash: hashedPassword,
+			Name:  req.Name,
+			Email: req.Email,
+			Phone: req.Phone,
 		},
+		Password:  req.Password,
 		Otp:       otp,
 		CreatedAt: time.Now(),
 	}
@@ -94,15 +95,31 @@ func (s *MyUserService) VerifyEmail(ctx context.Context, req models.VerifyReq) (
 		return 0, errs.ErrInvalidOtp
 	}
 
+	if time.Since(inwaiting.CreatedAt) > 10*time.Minute {
+		s.cache.Remove(req.Email)
+		return 0, errs.ErrOtpExpired
+	}
+
 	if inwaiting.Otp != req.Code {
+		inwaiting.Attempts++
+		if inwaiting.Attempts >= 3 {
+			s.cache.Remove(req.Email)
+			return 0, errs.ErrTooManyAttempts
+		}
+		s.cache.Set(req.Email, inwaiting, 10*time.Minute)
 		return 0, errs.ErrInvalidOtp
+	}
+
+	hashedPassword, err := s.hasher.Hash(inwaiting.Password)
+	if err != nil {
+		return 0, err
 	}
 
 	id, err := s.repo.CreateUser(ctx, &models.RegisterRequest{
 		Name:  inwaiting.User.Name,
 		Email: inwaiting.User.Email,
 		Phone: inwaiting.User.Phone,
-	}, inwaiting.User.PassworHash)
+	}, hashedPassword)
 
 	if err != nil {
 		var pgErr *pgconn.PgError

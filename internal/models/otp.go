@@ -18,4 +18,6 @@ type WaitingUser struct {
 	User      User
 	Otp       string
 	CreatedAt time.Time
+	Password  string
+	Attempts  int
 }

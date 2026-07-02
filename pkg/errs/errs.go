@@ -24,4 +24,7 @@ var (
 	ErrInvalidOtp    = errors.New("invalid Otp code")
 	WrongOldPassword = errors.New("old password is incorrect")
 	ErrOtpExpired    = errors.New("OTP code expired")
+
+	ErrTooManyRequests = errors.New("too many requests, please try again later")
+	ErrTooManyAttempts = errors.New("too many failed attempts, please request a new OTP")
 )
