@@ -27,6 +27,7 @@ type UserService interface {
 	VerifyEmail(ctx context.Context, req models.VerifyReq) (uint, error)
 	ChangePassword(ctx context.Context, id uint, oldPass, newPass string) error
 	GetLoginHistory(ctx context.Context, userID uint, role string) ([]models.LoginHistory, error)
+	Logout(ctx context.Context, refreshToken string) error
 }
 
 type MyUserService struct {
@@ -276,4 +277,9 @@ func (s *MyUserService) ChangePassword(ctx context.Context, id uint, oldPass, ne
 func (s *MyUserService) GetLoginHistory(ctx context.Context, userID uint, role string) ([]models.LoginHistory, error) {
 	isAdmin := (role == "admin")
 	return s.repo.GetLoginHistory(ctx, userID, isAdmin)
+}
+
+func (s *MyUserService) Logout(ctx context.Context, refreshToken string) error {
+	tokenHash := security.HashToken(refreshToken)
+	return s.repo.DeleteRefreshToken(ctx, tokenHash)
 }
