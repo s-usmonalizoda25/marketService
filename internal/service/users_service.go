@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -12,6 +12,8 @@ import (
 	"github.com/s-usmonalizoda25/marketService/internal/repository"
 	"github.com/s-usmonalizoda25/marketService/pkg/cache"
 	"github.com/s-usmonalizoda25/marketService/pkg/errs"
+	"github.com/s-usmonalizoda25/marketService/pkg/logger"
+	"go.uber.org/zap"
 )
 
 type UserService interface {
@@ -27,8 +29,20 @@ type UserService interface {
 	VerifyEmail(ctx context.Context, req models.VerifyReq) (uint, error)
 	ChangePassword(ctx context.Context, id uint, oldPass, newPass string) error
 	GetLoginHistory(ctx context.Context, userID uint, role string) ([]models.LoginHistory, error)
-	Logout(ctx context.Context, refreshToken string) error
+	Logout(ctx context.Context, userID uint, refreshToken string) error
 }
+
+const (
+	// Префикс ключа ограничения частоты отправки OTP. Раньше проверялся ключ "linit:",
+	// а записывался "limit:", из-за опечатки ограничение не работало вообще.
+	otpLimitPrefix = "limit:"
+	otpResendDelay = 2 * time.Minute
+	otpTTL         = 10 * time.Minute
+	maxOtpAttempts = 3
+
+	// Один срок жизни refresh-токена и при входе, и при обновлении (было 30 и 7 дней).
+	refreshTokenTTL = 30 * 24 * time.Hour
+)
 
 type MyUserService struct {
 	repo       repository.UserRepo
@@ -36,25 +50,26 @@ type MyUserService struct {
 	jwtManager *security.JWTManager
 	cache      cache.MemoryCache
 	mailer     EmailSender
+	log        *logger.Logger
 }
 
 type EmailSender interface {
 	SendOTP(ctx context.Context, email string, code string) error
 }
 
-func NewMyUserService(repo repository.UserRepo, hasher *security.BcryptHasher, jwtManager *security.JWTManager, cache cache.MemoryCache, mailer EmailSender) *MyUserService {
+func NewMyUserService(repo repository.UserRepo, hasher *security.BcryptHasher, jwtManager *security.JWTManager, cache cache.MemoryCache, mailer EmailSender, log *logger.Logger) *MyUserService {
 	return &MyUserService{
 		repo:       repo,
 		hasher:     hasher,
 		jwtManager: jwtManager,
 		cache:      cache,
 		mailer:     mailer,
+		log:        log,
 	}
 }
 
 func (s *MyUserService) RegisterRequest(req models.RegisterReq) error {
-	_, found := s.cache.Get("linit:" + req.Email)
-	if found {
+	if _, found := s.cache.Get(otpLimitPrefix + req.Email); found {
 		return errs.ErrTooManyRequests
 	}
 	otp, err := security.GenerateOTP()
@@ -62,12 +77,18 @@ func (s *MyUserService) RegisterRequest(req models.RegisterReq) error {
 		return err
 	}
 
-	err = s.mailer.SendOTP(context.Background(), req.Email, otp)
+	// Пароль хешируем сразу: открытый пароль не должен лежать в памяти 10 минут,
+	// пока пользователь вводит код.
+	passwordHash, err := s.hasher.Hash(req.Password)
 	if err != nil {
 		return err
 	}
 
-	s.cache.Set("limit:"+req.Email, true, 2*time.Minute)
+	if err := s.mailer.SendOTP(context.Background(), req.Email, otp); err != nil {
+		return err
+	}
+
+	s.cache.Set(otpLimitPrefix+req.Email, true, otpResendDelay)
 
 	waitingUser := models.WaitingUser{
 		User: models.User{
@@ -75,12 +96,12 @@ func (s *MyUserService) RegisterRequest(req models.RegisterReq) error {
 			Email: req.Email,
 			Phone: req.Phone,
 		},
-		Password:  req.Password,
-		Otp:       otp,
-		CreatedAt: time.Now(),
+		PasswordHash: passwordHash,
+		Otp:          otp,
+		CreatedAt:    time.Now(),
 	}
 
-	s.cache.Set(req.Email, waitingUser, 10*time.Minute)
+	s.cache.Set(req.Email, waitingUser, otpTTL)
 	return nil
 }
 
@@ -95,31 +116,27 @@ func (s *MyUserService) VerifyEmail(ctx context.Context, req models.VerifyReq) (
 		return 0, errs.ErrInvalidOtp
 	}
 
-	if time.Since(inwaiting.CreatedAt) > 10*time.Minute {
+	if time.Since(inwaiting.CreatedAt) > otpTTL {
 		s.cache.Remove(req.Email)
 		return 0, errs.ErrOtpExpired
 	}
 
-	if inwaiting.Otp != req.Code {
+	// Сравнение за постоянное время: по скорости ответа нельзя подобрать код по цифре.
+	if subtle.ConstantTimeCompare([]byte(inwaiting.Otp), []byte(req.Code)) != 1 {
 		inwaiting.Attempts++
-		if inwaiting.Attempts >= 3 {
+		if inwaiting.Attempts >= maxOtpAttempts {
 			s.cache.Remove(req.Email)
 			return 0, errs.ErrTooManyAttempts
 		}
-		s.cache.Set(req.Email, inwaiting, 10*time.Minute)
+		s.cache.Set(req.Email, inwaiting, otpTTL-time.Since(inwaiting.CreatedAt))
 		return 0, errs.ErrInvalidOtp
-	}
-
-	hashedPassword, err := s.hasher.Hash(inwaiting.Password)
-	if err != nil {
-		return 0, err
 	}
 
 	id, err := s.repo.CreateUser(ctx, &models.RegisterRequest{
 		Name:  inwaiting.User.Name,
 		Email: inwaiting.User.Email,
 		Phone: inwaiting.User.Phone,
-	}, hashedPassword)
+	}, inwaiting.PasswordHash)
 
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -154,6 +171,11 @@ func (s *MyUserService) Register(ctx context.Context, req *models.RegisterReques
 func (s *MyUserService) Login(ctx context.Context, req *models.LoginRequest, ip, userAgent string) (*models.TokenResponse, error) {
 	user, err := s.repo.GetUserByEmail(ctx, req.Email)
 	if err != nil {
+		// Тот же ответ, что и на неверный пароль: иначе по 404/401 можно узнать,
+		// какие email зарегистрированы.
+		if errors.Is(err, errs.ErrUserNotFound) {
+			return nil, errs.ErrInvalidCredentials
+		}
 		return nil, err
 	}
 
@@ -172,7 +194,7 @@ func (s *MyUserService) Login(ctx context.Context, req *models.LoginRequest, ip,
 		return nil, err
 	}
 
-	refreshExpiresAt := time.Now().Add(30 * 24 * time.Hour)
+	refreshExpiresAt := time.Now().Add(refreshTokenTTL)
 
 	tokenHash := security.HashToken(refreshToken)
 	err = s.repo.SaveRefreshTokens(ctx, user.ID, tokenHash, refreshExpiresAt)
@@ -182,7 +204,8 @@ func (s *MyUserService) Login(ctx context.Context, req *models.LoginRequest, ip,
 
 	err = s.repo.SaveLoginHistory(ctx, user.ID, ip, userAgent)
 	if err != nil {
-		fmt.Printf("ERROR: failed to save login history: %v\n", err)
+		// История входов не должна ломать сам вход, поэтому только логируем.
+		s.log.Warn("failed to save login history", zap.Uint("user_id", user.ID), zap.Error(err))
 	}
 
 	return &models.TokenResponse{
@@ -209,6 +232,11 @@ func (s *MyUserService) Refresh(ctx context.Context, refreshToken string) (*mode
 
 	user, err := s.repo.GetUserById(ctx, rt.UserID)
 	if err != nil {
+		// Удалённый пользователь не должен продлевать сессию старым токеном.
+		if errors.Is(err, errs.ErrUserNotFound) {
+			_ = s.repo.DeleteRefreshToken(ctx, tokenHash)
+			return nil, errs.ErrTokenInvalid
+		}
 		return nil, err
 	}
 
@@ -228,7 +256,7 @@ func (s *MyUserService) Refresh(ctx context.Context, refreshToken string) (*mode
 	}
 
 	newHash := security.HashToken(newRefreshToken)
-	refreshExpiresAt := time.Now().Add(7 * 24 * time.Hour)
+	refreshExpiresAt := time.Now().Add(refreshTokenTTL)
 
 	err = s.repo.SaveRefreshTokens(ctx, user.ID, newHash, refreshExpiresAt)
 	if err != nil {
@@ -296,7 +324,16 @@ func (s *MyUserService) GetLoginHistory(ctx context.Context, userID uint, role s
 	return s.repo.GetLoginHistory(ctx, userID, isAdmin)
 }
 
-func (s *MyUserService) Logout(ctx context.Context, refreshToken string) error {
+// Logout удаляет refresh-токен, только если он принадлежит тому же пользователю,
+// что и access-токен: чужую сессию так завершить нельзя.
+func (s *MyUserService) Logout(ctx context.Context, userID uint, refreshToken string) error {
 	tokenHash := security.HashToken(refreshToken)
+	rt, err := s.repo.GetRefreshToken(ctx, tokenHash)
+	if err != nil {
+		return err
+	}
+	if rt.UserID != userID {
+		return errs.ErrTokenInvalid
+	}
 	return s.repo.DeleteRefreshToken(ctx, tokenHash)
 }
