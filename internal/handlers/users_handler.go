@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -77,10 +78,11 @@ func (h *UserHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := r.RemoteAddr
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		ip = xff
+	// X-Forwarded-For присылает сам клиент, и подделать его можно любым значением.
+	// Без доверенного прокси берём адрес соединения.
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
 	}
 
 	userAgent := r.UserAgent()
@@ -284,6 +286,12 @@ func (h *UserHandler) AdminGetLoginHistory(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *UserHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	userID, ok := r.Context().Value(UserIDKey).(uint)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	var req struct {
 		RefreshToken string `json:"refresh_token"`
 	}
@@ -292,12 +300,13 @@ func (h *UserHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := h.service.Logout(r.Context(), req.RefreshToken)
+	err := h.service.Logout(r.Context(), userID, req.RefreshToken)
 	if err != nil {
 		HandleError(w, h.log, err)
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"message": "logged out successfully"}`))
 }

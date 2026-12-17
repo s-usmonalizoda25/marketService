@@ -14,10 +14,11 @@ type VerifyReq struct {
 	Code  string `json:"code"`
 }
 
+// WaitingUser — пользователь, который ещё не подтвердил email кодом.
 type WaitingUser struct {
-	User      User
-	Otp       string
-	CreatedAt time.Time
-	Password  string
-	Attempts  int
+	User         User
+	Otp          string
+	CreatedAt    time.Time
+	PasswordHash string // уже хеш, открытый пароль не храним
+	Attempts     int
 }

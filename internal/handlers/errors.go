@@ -49,8 +49,18 @@ func HandleError(w http.ResponseWriter, log *logger.Logger, err error) {
 		w.WriteHeader(http.StatusConflict)
 		w.Write([]byte(`{"error": "email already exists"}`))
 
-	case errors.Is(err, errs.ErrInvalidOrderPrice) || errors.Is(err, errs.ErrEmptyProductStatus) || errors.Is(err, errs.ErrCannotCancelOrder):
+	case errors.Is(err, errs.ErrInvalidOrderPrice),
+		errors.Is(err, errs.ErrEmptyProductStatus),
+		errors.Is(err, errs.ErrCannotCancelOrder),
+		errors.Is(err, errs.ErrEmptyName),
+		errors.Is(err, errs.ErrInvalidRole),
+		errors.Is(err, errs.ErrInvalidStatus):
 		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error": "` + err.Error() + `"}`))
+
+	// Эти ошибки раньше не обрабатывались и превращались в 500.
+	case errors.Is(err, errs.ErrTooManyRequests), errors.Is(err, errs.ErrTooManyAttempts):
+		w.WriteHeader(http.StatusTooManyRequests)
 		w.Write([]byte(`{"error": "` + err.Error() + `"}`))
 
 	default:

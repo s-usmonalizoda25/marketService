@@ -74,10 +74,14 @@ func (s *MyOrderService) UpdateOrderStatus(ctx context.Context, userID uint, use
 		return err
 	}
 
-	if order.UserID != userID {
+	isAdmin := userRole == string(models.RoleAdmin)
+
+	// Раньше проверка владельца стояла до проверки роли, и админ не мог
+	// менять статус чужих заказов. Теперь владелец или админ.
+	if !isAdmin && order.UserID != userID {
 		return errs.ErrAccessDenied
 	}
-	if userRole != "admin" {
+	if !isAdmin {
 		if status != models.StatusCanceled {
 			return errs.ErrAccessDenied
 		}
