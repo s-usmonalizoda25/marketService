@@ -24,9 +24,9 @@ import (
 )
 
 func main() {
-	err := godotenv.Load("config/config.env")
-	if err != nil {
-		log.Fatalf("failed to initialize env: %v", err)
+	// Файл нужен только для локального запуска; в Docker переменные приходят из окружения.
+	if err := godotenv.Load("config/config.env"); err != nil {
+		log.Println("config/config.env not found, using environment variables")
 	}
 
 	mainLog := logger.New()
@@ -82,7 +82,7 @@ func main() {
 
 	userCache := cache.NewMemoryCache()
 
-	userService := service.NewMyUserService(userRepo, hasher, jwtManager, userCache, smtpClient)
+	userService := service.NewMyUserService(userRepo, hasher, jwtManager, userCache, smtpClient, mainLog)
 	orderService := service.NewMyOrderService(orderRepo)
 
 	userHandler := handlers.NewUserHandler(userService, mainLog)
